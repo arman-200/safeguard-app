@@ -1,0 +1,24 @@
+kind = "mobile"
+previewPath = "/"
+title = "SafeGuard Parent"
+description = "The parent control center app for SafeGuard Parental Control. Allows parents to monitor their child's device in real-time: view live GPS location, battery/network status, geofencing, synced photos. Remotely lock/unlock device, trigger siren, request screenshots, send live overlay banners, manage app usage limits, and send encrypted offline SMS commands."
+version = "1.0.0"
+id = "artifacts/parent-app"
+router = "expo-domain"
+
+[[services]]
+name = "expo"
+ensurePreviewReachable = "/status"
+paths = [ "/" ]
+localPort = 25336
+
+[services.development]
+run = "pnpm --filter @workspace/parent-app run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/parent-app", "run", "build" ]
+run = [ "pnpm", "--filter", "@workspace/parent-app", "run", "serve" ]
+
+[services.env]
+PORT = "25336"
+BASE_PATH = "/"

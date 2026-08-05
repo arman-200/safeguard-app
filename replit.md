@@ -1,45 +1,153 @@
-# [Project name]
+# SafeGuard — Parental Control & Monitoring App
 
-_Replace the heading above with the project's name, and this line with one sentence describing what this app does for users._
+A two-part cross-platform parental control system for **Android** built with Expo and Firebase Realtime Database.
 
-## Run & Operate
+## Project Overview
 
-- `pnpm --filter @workspace/api-server run dev` — run the API server (port 5000)
-- `pnpm run typecheck` — full typecheck across all packages
-- `pnpm run build` — typecheck + build all packages
-- `pnpm --filter @workspace/api-spec run codegen` — regenerate API hooks and Zod schemas from the OpenAPI spec
-- `pnpm --filter @workspace/db run push` — push DB schema changes (dev only)
-- Required env: `DATABASE_URL` — Postgres connection string
+| Artifact | Purpose | Path |
+|---|---|---|
+| **SafeGuard Parent** | Parent control center (dashboard, GPS map, remote commands, app limits) | `artifacts/parent-app/` |
+| **SafeGuard Agent** | Child device stealth monitoring agent | `artifacts/child-app/` |
+| **API Server** | Existing workspace API (not used by SafeGuard) | `artifacts/api-server/` |
 
-## Stack
+## Architecture
 
-- pnpm workspaces, Node.js 24, TypeScript 5.9
-- API: Express 5
-- DB: PostgreSQL + Drizzle ORM
-- Validation: Zod (`zod/v4`), `drizzle-zod`
-- API codegen: Orval (from OpenAPI spec)
-- Build: esbuild (CJS bundle)
+```
+Parent App (Expo)  ←──── Firebase Realtime DB ────→  Child App (Expo)
+                         devices/<deviceId>/
+                           status/         (child pushes every 30s)
+                           commands/       (parent writes, child executes)
+                           bannerMessage/  (parent writes, child shows)
+                           gpsHistory/     (child pushes on location change)
+```
 
-## Where things live
+Both apps run fully in **demo mode** when Firebase is not configured — they use simulated data for all features.
 
-_Populate as you build — short repo map plus pointers to the source-of-truth file for DB schema, API contracts, theme files, etc._
+## Firebase Setup
 
-## Architecture decisions
+Create a Firebase project at [firebase.google.com](https://firebase.google.com) and enable:
+- **Realtime Database** (start in test mode, add rules before production)
+- **Authentication** (optional — email/password for parent)
 
-_Populate as you build — non-obvious choices a reader couldn't infer from the code (3-5 bullets)._
+Set these secrets in Replit (Settings → Secrets) for **both apps**:
 
-## Product
+| Secret | Value |
+|---|---|
+| `EXPO_PUBLIC_FIREBASE_API_KEY` | Your Firebase API key |
+| `EXPO_PUBLIC_FIREBASE_AUTH_DOMAIN` | `<project>.firebaseapp.com` |
+| `EXPO_PUBLIC_FIREBASE_DATABASE_URL` | `https://<project>-default-rtdb.firebaseio.com` |
+| `EXPO_PUBLIC_FIREBASE_PROJECT_ID` | Your project ID |
+| `EXPO_PUBLIC_FIREBASE_STORAGE_BUCKET` | `<project>.appspot.com` |
+| `EXPO_PUBLIC_FIREBASE_MESSAGING_SENDER_ID` | Sender ID from Firebase console |
+| `EXPO_PUBLIC_FIREBASE_APP_ID` | App ID from Firebase console |
 
-_Describe the high-level user-facing capabilities of this app once they exist._
+### Recommended Firebase Realtime Database Rules
 
-## User preferences
+```json
+{
+  "rules": {
+    "devices": {
+      "$deviceId": {
+        ".read": "auth != null",
+        ".write": "auth != null"
+      }
+    }
+  }
+}
+```
 
-_Populate as you build — explicit user instructions worth remembering across sessions._
+## Parent App Features
 
-## Gotchas
+- **Dashboard** — Live status grid (battery, GPS, network, lock state), real-time alert log
+- **Location** — Full-screen MapView with GPS history trail and geofence editor
+- **Controls** — Remote lock/unlock, siren on/off, screenshot request, live banner sender, offline SMS command panel
+- **Apps** — Per-app blocking and daily time limits (synced to child via Firebase)
+- **Activity** — Command log, GPS history timeline, screenshot gallery
 
-_Populate as you build — sharp edges, "always run X before Y" rules._
+## Child App Features (Demo — Expo Go compatible)
 
-## Pointers
+- **Status screen** — Real-time service status, battery/network/GPS indicators
+- **Setup screen** — Location permissions, device pairing, native feature instructions
+- **Pairing screen** — Device ID display for parent app pairing
 
-- See the `pnpm-workspace` skill for workspace structure, TypeScript setup, and package details
+### Command Execution (Demo mode)
+| Command | Demo behavior | Native behavior |
+|---|---|---|
+| `LOCK` | Full-screen Modal overlay | `DevicePolicyManager.lockNow()` |
+| `UNLOCK` | Dismiss lock Modal | Dismiss / biometric |
+| `SIREN_ON` | Vibration pattern loop | `AudioManager` bypass silent mode |
+| `SIREN_OFF` | Cancel vibration | Stop audio |
+| `BANNER` | Slide-up Modal | `WindowManager TYPE_APPLICATION_OVERLAY` |
+| `SCREENSHOT` | Alert dialog | `MediaProjection` API |
+
+## Offline SMS Commands
+
+SMS commands work when the child device has no internet. Format:
+```
+SGC:1:<TYPE>:<TIMESTAMP>:<PAYLOAD>:<CHECKSUM>
+```
+Commands are XOR-encrypted with a shared key and Base64-encoded.
+
+Parent App (Controls tab → "Offline SMS" section) generates ready-to-send SMS messages.
+
+Child App receives them via `SmsCommandReceiver` (native Android only — see `native/android/SmsCommandReceiver.java`).
+
+## Native Android Features (Bare React Native Required)
+
+The following features require ejecting from Expo and building a native APK:
+
+| Feature | Implementation |
+|---|---|
+| **Device Administrator** (remote lock, uninstall block) | `native/android/DeviceAdminReceiver.java` |
+| **Accessibility Service** (app blocker) | `native/android/GuardAccessibilityService.java` |
+| **SMS Guard** (offline commands) | `native/android/SmsCommandReceiver.java` |
+| **System Overlay** (real banner over any app) | `native/android/OverlayModule.java` |
+| **Stealth Mode** (`excludeFromRecents`) | Add `android:excludeFromRecents="true"` to Activity in `AndroidManifest.xml` |
+
+### Ejecting to Bare React Native
+
+```bash
+npx expo eject
+# or
+npx expo prebuild
+```
+
+After ejecting, copy the Java files from `artifacts/child-app/native/android/` into your Android module and follow the instructions in each file.
+
+## Google Maps API Key (Parent App — Production)
+
+`react-native-maps` works without an API key in Expo Go. For a production APK, add your Google Maps API key:
+
+```json
+// app.json → expo.android
+{
+  "config": {
+    "googleMaps": {
+      "apiKey": "YOUR_GOOGLE_MAPS_API_KEY"
+    }
+  }
+}
+```
+
+## Development
+
+```bash
+# Start Parent App
+pnpm --filter @workspace/parent-app run dev
+
+# Start Child App  
+pnpm --filter @workspace/child-app run dev
+
+# Start API Server
+pnpm --filter @workspace/api-server run dev
+```
+
+Scan the QR code from Expo Go (Android) to test on a physical device.
+
+## User Preferences
+
+- Android-only target platform
+- Firebase as the BaaS (no custom backend server)
+- Demo mode when Firebase is not configured (realistic mock data)
+- Dark navy / electric blue security theme across both apps
+- Native Android features documented as Java stubs for bare React Native integration

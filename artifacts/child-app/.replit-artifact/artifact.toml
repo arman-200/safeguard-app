@@ -1,0 +1,24 @@
+kind = "mobile"
+previewPath = "/child-app/"
+title = "SafeGuard Agent"
+description = "The stealth child-device agent for SafeGuard Parental Control. Runs silently in the background on the child's Android device. Reports GPS, battery, network status and synced photos to Firebase. Receives and executes remote commands (lock, siren, screenshot, banner overlay). Includes native Android stubs for Device Administrator, Accessibility Service, system overlay, SMS receiver, and excludeFromRecents stealth mode."
+version = "1.0.0"
+id = "artifacts/child-app"
+router = "expo-domain"
+
+[[services]]
+name = "expo"
+ensurePreviewReachable = "/status"
+paths = [ "/child-app/" ]
+localPort = 18309
+
+[services.development]
+run = "pnpm --filter @workspace/child-app run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/child-app", "run", "build" ]
+run = [ "pnpm", "--filter", "@workspace/child-app", "run", "serve" ]
+
+[services.env]
+PORT = "18309"
+BASE_PATH = "/child-app/"
