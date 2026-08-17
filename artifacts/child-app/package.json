@@ -57,8 +57,9 @@
   },
   "dependencies": {
     "expo-av": "^16.0.8",
-    "expo-battery": "^57.0.1",
-    "expo-network": "^57.0.1",
+    "expo-battery": "^10.0.8",
+    "expo-media-library": "~18.2.1",
+    "expo-network": "^8.0.8",
     "firebase": "^12.17.0"
   }
 }

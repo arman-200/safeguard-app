@@ -37,7 +37,7 @@ function ServiceRow({ label, active, native = false, colors }: ServiceRowProps) 
 export default function AgentStatusScreen() {
   const colors = useColors();
   const insets = useSafeAreaInsets();
-  const { state, dismissBanner, dismissLock } = useAgent();
+  const { state, dismissBanner, dismissLock, capturePhoto } = useAgent();
   const pulseAnim = useRef(new Animated.Value(1)).current;
   const fadeAnim = useRef(new Animated.Value(0)).current;
 

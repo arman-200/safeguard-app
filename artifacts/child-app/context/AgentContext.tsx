@@ -1,22 +1,22 @@
 /**
  * AgentContext — Heart of the Child device agent.
  *
- * Responsibilities:
- * 1. Device ID management (AsyncStorage pairing)
- * 2. GPS tracking (expo-location, foreground — background needs dev build)
- * 3. Battery & network monitoring
- * 4. Firebase status reporting (push status every 30s)
- * 5. Firebase command listener (real-time commands from parent)
- * 6. Command execution: LOCK, UNLOCK, SIREN_ON/OFF, BANNER, SCREENSHOT, REFRESH
- * 7. Offline command queue (process on reconnect)
- *
- * Native features (require bare React Native build):
- * - LOCK: Uses Device Administrator API to lock device screen
- * - SIREN: Uses AudioManager to bypass silent mode
- * - BANNER: Uses WindowManager TYPE_APPLICATION_OVERLAY for true system overlay
- * - SMS commands: Processed by SmsCommandReceiver BroadcastReceiver
- * - App blocking: Uses AccessibilityService to detect & close blocked apps
- * - Stealth: android:excludeFromRecents="true" in AndroidManifest
+ * Firebase data path contract (writes to device ROOT via update()):
+ *   devices/<id>/battery          number 0-100
+ *   devices/<id>/isCharging       boolean
+ *   devices/<id>/network          'wifi'|'4g'|'3g'|'2g'|'none'
+ *   devices/<id>/isOnline         boolean
+ *   devices/<id>/isLocked         boolean
+ *   devices/<id>/isSirenActive    boolean
+ *   devices/<id>/gps              { lat, lng, accuracy, speed, timestamp }
+ *   devices/<id>/lastSeen         serverTimestamp
+ *   devices/<id>/name             string
+ *   devices/<id>/gpsHistory/<key> { lat, lng, accuracy, speed, timestamp }
+ *   devices/<id>/alerts/<key>     { type, message, timestamp }
+ *   devices/<id>/photos/<key>     { thumbnail, timestamp }
+ *   devices/<id>/commands/<key>   { type, payload, processed, timestamp }
+ *   devices/<id>/geofence         { lat, lng, radius, name, active }
+ *   devices/<id>/bannerMessage    { text, active, timestamp }
  */
 import React, {
   createContext,
@@ -26,12 +26,24 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { Alert, Vibration, Platform } from 'react-native';
+import { Alert, Platform, Vibration } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Location from 'expo-location';
 import * as Battery from 'expo-battery';
 import * as Network from 'expo-network';
-import { getDB, isFirebaseConfigured, ref, onValue, set, push, serverTimestamp, off } from '@/lib/firebase';
+import * as ImagePicker from 'expo-image-picker';
+import * as MediaLibrary from 'expo-media-library';
+import {
+  getDB,
+  isFirebaseConfigured,
+  ref,
+  onValue,
+  set,
+  push,
+  update,
+  serverTimestamp,
+  off,
+} from '@/lib/firebase';
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -43,16 +55,26 @@ export interface GpsPoint {
   timestamp: Date;
 }
 
+export interface Geofence {
+  lat: number;
+  lng: number;
+  radius: number;
+  name: string;
+  active: boolean;
+}
+
 export interface ServiceStatuses {
   locationTracking: boolean;
   batteryMonitor: boolean;
   commandListener: boolean;
   firebaseSync: boolean;
-  deviceAdmin: boolean;       // Native-only: Device Administrator
-  accessibilityService: boolean; // Native-only: Accessibility Service
-  smsGuard: boolean;           // Native-only: SMS Receiver
-  overlayPermission: boolean;  // Native-only: Draw Over Apps
-  stealthMode: boolean;        // Native-only: excludeFromRecents
+  cameraAccess: boolean;
+  mediaAccess: boolean;
+  deviceAdmin: boolean;
+  accessibilityService: boolean;
+  smsGuard: boolean;
+  overlayPermission: boolean;
+  stealthMode: boolean;
 }
 
 export interface AgentState {
@@ -64,6 +86,8 @@ export interface AgentState {
   battery: { level: number; isCharging: boolean };
   network: { type: string; isConnected: boolean };
   gps: GpsPoint | null;
+  geofence: Geofence | null;
+  geofenceStatus: 'inside' | 'outside' | 'unknown';
   isLocked: boolean;
   isSirenActive: boolean;
   bannerMessage: string | null;
@@ -71,6 +95,7 @@ export interface AgentState {
   serviceStatuses: ServiceStatuses;
   lastSyncAt: Date | null;
   commandsProcessed: number;
+  capturedPhotos: string[]; // local data URIs
 }
 
 interface AgentContextValue {
@@ -78,19 +103,56 @@ interface AgentContextValue {
   setDeviceId: (id: string) => Promise<void>;
   setDeviceName: (name: string) => Promise<void>;
   dismissBanner: () => void;
-  dismissLock: () => void; // demo only — real lock uses Device Admin
+  dismissLock: () => void;
+  capturePhoto: () => Promise<void>;
+  requestAllPermissions: () => Promise<void>;
 }
 
 // ── Constants ──────────────────────────────────────────────────────────────
-
 const DEVICE_ID_KEY = '@safeguard/agent/deviceId';
 const DEVICE_NAME_KEY = '@safeguard/agent/deviceName';
-const SYNC_INTERVAL_MS = 30000; // 30 seconds
-const VIBRATION_SIREN = [0, 300, 200, 300, 200, 300]; // pattern
+const SYNC_INTERVAL_MS = 30_000;
+const GPS_HISTORY_THROTTLE_MS = 60_000; // 1 GPS history entry per minute
+const BATTERY_LOW_THRESHOLD = 10;
+const VIBRATION_SIREN = [0, 400, 200, 400, 200, 400];
 
-// ── Context ────────────────────────────────────────────────────────────────
+// ── Helpers ────────────────────────────────────────────────────────────────
 
-const AgentContext = createContext<AgentContextValue | null>(null);
+function normalizeNetworkType(raw: string): string {
+  const s = (raw ?? '').toUpperCase();
+  if (s === 'WIFI') return 'wifi';
+  if (s === 'CELLULAR' || s === '4G') return '4g';
+  if (s === '3G') return '3g';
+  if (s === '2G') return '2g';
+  if (s === 'NONE' || s === 'NO_CONNECTION') return 'none';
+  return 'wifi';
+}
+
+function haversineMetres(lat1: number, lng1: number, lat2: number, lng2: number) {
+  const R = 6_371_000;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLng = ((lng2 - lng1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLng / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+const DEFAULT_STATUSES: ServiceStatuses = {
+  locationTracking: false,
+  batteryMonitor: false,
+  commandListener: false,
+  firebaseSync: false,
+  cameraAccess: false,
+  mediaAccess: false,
+  deviceAdmin: false,
+  accessibilityService: false,
+  smsGuard: false,
+  overlayPermission: false,
+  stealthMode: false,
+};
 
 const DEFAULT_STATE: AgentState = {
   deviceId: '',
@@ -101,121 +163,130 @@ const DEFAULT_STATE: AgentState = {
   battery: { level: 0, isCharging: false },
   network: { type: 'unknown', isConnected: false },
   gps: null,
+  geofence: null,
+  geofenceStatus: 'unknown',
   isLocked: false,
   isSirenActive: false,
   bannerMessage: null,
   bannerVisible: false,
-  serviceStatuses: {
-    locationTracking: false,
-    batteryMonitor: false,
-    commandListener: false,
-    firebaseSync: false,
-    deviceAdmin: false,
-    accessibilityService: false,
-    smsGuard: false,
-    overlayPermission: false,
-    stealthMode: false,
-  },
+  serviceStatuses: DEFAULT_STATUSES,
   lastSyncAt: null,
   commandsProcessed: 0,
+  capturedPhotos: [],
 };
+
+// ── Context ────────────────────────────────────────────────────────────────
+const AgentContext = createContext<AgentContextValue | null>(null);
 
 export function AgentProvider({ children }: { children: React.ReactNode }) {
   const [state, setState] = useState<AgentState>(DEFAULT_STATE);
-  const sirenRef = useRef<NodeJS.Timeout | null>(null);
-  const syncIntervalRef = useRef<NodeJS.Timeout | null>(null);
+
+  // Refs to avoid stale closures in async callbacks
+  const deviceIdRef = useRef('');
+  const geofenceRef = useRef<Geofence | null>(null);
+  const sirenRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const syncIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const locationSubRef = useRef<Location.LocationSubscription | null>(null);
-  const firebaseUnsubRef = useRef<(() => void) | null>(null);
+  const lastGpsPushRef = useRef<number>(0);
+  const lastBatteryAlertRef = useRef(false); // true once alerted for this low cycle
+  const prevNetworkRef = useRef<boolean | null>(null);
 
-  const updateState = useCallback((updates: Partial<AgentState>) => {
-    setState((prev) => ({ ...prev, ...updates }));
-  }, []);
+  const updateState = useCallback((updates: Partial<AgentState>) =>
+    setState((prev) => ({ ...prev, ...updates })), []);
 
-  const updateServices = useCallback((updates: Partial<ServiceStatuses>) => {
+  const updateServices = useCallback((updates: Partial<ServiceStatuses>) =>
     setState((prev) => ({
       ...prev,
       serviceStatuses: { ...prev.serviceStatuses, ...updates },
-    }));
-  }, []);
+    })), []);
+
+  // Keep deviceIdRef in sync
+  useEffect(() => { deviceIdRef.current = state.deviceId; }, [state.deviceId]);
+  useEffect(() => { geofenceRef.current = state.geofence; }, [state.geofence]);
 
   // ── Load persisted IDs ─────────────────────────────────────────────────
   useEffect(() => {
     (async () => {
-      const [storedId, storedName] = await Promise.all([
+      const [id, name] = await Promise.all([
         AsyncStorage.getItem(DEVICE_ID_KEY),
         AsyncStorage.getItem(DEVICE_NAME_KEY),
       ]);
-      if (storedId) {
-        updateState({
-          deviceId: storedId,
-          deviceName: storedName ?? 'Child Device',
-          isPaired: true,
-        });
-      }
+      if (id) updateState({ deviceId: id, deviceName: name ?? 'Child Device', isPaired: true });
     })();
   }, []);
 
   // ── Battery monitoring ─────────────────────────────────────────────────
   useEffect(() => {
     if (Platform.OS === 'web') return;
-    let sub: Battery.BatteryLevelUpdateSubscription | null = null;
-    let chargeSub: Battery.PowerModeChangeListener | null = null;
+    let levelSub: Battery.BatteryLevelUpdateSubscription | null = null;
 
     (async () => {
       try {
         const level = await Battery.getBatteryLevelAsync();
-        const state = await Battery.getBatteryStateAsync();
-        updateState({
-          battery: {
-            level: Math.round(level * 100),
-            isCharging: state === Battery.BatteryState.CHARGING || state === Battery.BatteryState.FULL,
-          },
-        });
+        const bState = await Battery.getBatteryStateAsync();
+        const isCharging =
+          bState === Battery.BatteryState.CHARGING || bState === Battery.BatteryState.FULL;
+        updateState({ battery: { level: Math.round(level * 100), isCharging } });
         updateServices({ batteryMonitor: true });
 
-        sub = Battery.addBatteryLevelListener(({ batteryLevel }) => {
-          setState((prev) => ({
-            ...prev,
-            battery: { ...prev.battery, level: Math.round(batteryLevel * 100) },
-          }));
+        levelSub = Battery.addBatteryLevelListener(({ batteryLevel }) => {
+          const lvl = Math.round(batteryLevel * 100);
+          setState((prev) => ({ ...prev, battery: { ...prev.battery, level: lvl } }));
+
+          // Battery low alert
+          if (lvl <= BATTERY_LOW_THRESHOLD && !lastBatteryAlertRef.current) {
+            lastBatteryAlertRef.current = true;
+            const db = getDB();
+            const did = deviceIdRef.current;
+            if (db && did) {
+              push(ref(db, `devices/${did}/alerts`), {
+                type: 'battery_low',
+                message: `Battery at ${lvl}% — please charge the device`,
+                timestamp: new Date().toISOString(),
+                read: false,
+              }).catch(() => {});
+            }
+          } else if (lvl > BATTERY_LOW_THRESHOLD + 5) {
+            lastBatteryAlertRef.current = false; // reset when charged back up
+          }
         });
-        chargeSub = Battery.addLowPowerModeListener(() => {});
       } catch {
-        // Battery not available in web/simulator
+        // Battery API unavailable (web/simulator)
       }
     })();
 
-    return () => {
-      sub?.remove();
-      chargeSub?.remove();
-    };
+    return () => levelSub?.remove();
   }, []);
 
   // ── Network monitoring ─────────────────────────────────────────────────
   useEffect(() => {
-    (async () => {
-      try {
-        const state = await Network.getNetworkStateAsync();
-        updateState({
-          network: {
-            type: state.type ?? 'unknown',
-            isConnected: state.isConnected ?? false,
-          },
-          isOnline: state.isConnected ?? false,
-        });
-      } catch {}
-    })();
-
-    const interval = setInterval(async () => {
+    const poll = async () => {
       try {
         const s = await Network.getNetworkStateAsync();
-        updateState({
-          network: { type: s.type ?? 'unknown', isConnected: s.isConnected ?? false },
-          isOnline: s.isConnected ?? false,
+        const connected = s.isConnected ?? false;
+        const type = normalizeNetworkType(s.type ?? 'unknown');
+        setState((prev) => {
+          // Alert on connectivity change
+          if (prevNetworkRef.current !== null && prevNetworkRef.current !== connected) {
+            const db = getDB();
+            const did = deviceIdRef.current;
+            if (db && did) {
+              push(ref(db, `devices/${did}/alerts`), {
+                type: connected ? 'network_restored' : 'network_lost',
+                message: connected ? 'Internet connection restored' : 'Internet connection lost',
+                timestamp: new Date().toISOString(),
+                read: false,
+              }).catch(() => {});
+            }
+          }
+          prevNetworkRef.current = connected;
+          return { ...prev, network: { type, isConnected: connected }, isOnline: connected };
         });
       } catch {}
-    }, 15000);
+    };
 
+    poll();
+    const interval = setInterval(poll, 15_000);
     return () => clearInterval(interval);
   }, []);
 
@@ -228,16 +299,70 @@ export function AgentProvider({ children }: { children: React.ReactNode }) {
         if (status !== 'granted') return;
 
         locationSubRef.current = await Location.watchPositionAsync(
-          { accuracy: Location.Accuracy.High, timeInterval: 30000, distanceInterval: 10 },
+          { accuracy: Location.Accuracy.High, timeInterval: 30_000, distanceInterval: 10 },
           (loc) => {
             const gps: GpsPoint = {
               lat: loc.coords.latitude,
               lng: loc.coords.longitude,
               accuracy: loc.coords.accuracy ?? 0,
-              speed: loc.coords.speed ?? 0,
+              speed: Math.max(0, loc.coords.speed ?? 0),
               timestamp: new Date(loc.timestamp),
             };
-            setState((prev) => ({ ...prev, gps }));
+
+            setState((prev) => {
+              // Geofence check
+              const fence = geofenceRef.current;
+              let geofenceStatus: 'inside' | 'outside' | 'unknown' = 'unknown';
+              if (fence?.active) {
+                const dist = haversineMetres(gps.lat, gps.lng, fence.lat, fence.lng);
+                const wasOutside = prev.geofenceStatus === 'outside';
+                const nowOutside = dist > fence.radius;
+                geofenceStatus = nowOutside ? 'outside' : 'inside';
+
+                // Alert on geofence exit
+                if (nowOutside && !wasOutside) {
+                  const db = getDB();
+                  const did = deviceIdRef.current;
+                  if (db && did) {
+                    push(ref(db, `devices/${did}/alerts`), {
+                      type: 'geofence_exit',
+                      message: `Left "${fence.name}" safe zone`,
+                      timestamp: new Date().toISOString(),
+                      read: false,
+                    }).catch(() => {});
+                  }
+                } else if (!nowOutside && wasOutside) {
+                  const db = getDB();
+                  const did = deviceIdRef.current;
+                  if (db && did) {
+                    push(ref(db, `devices/${did}/alerts`), {
+                      type: 'geofence_enter',
+                      message: `Returned to "${fence.name}" safe zone`,
+                      timestamp: new Date().toISOString(),
+                      read: false,
+                    }).catch(() => {});
+                  }
+                }
+              }
+              return { ...prev, gps, geofenceStatus };
+            });
+
+            // Push to Firebase GPS history (throttled to 1/minute)
+            const now = Date.now();
+            if (now - lastGpsPushRef.current >= GPS_HISTORY_THROTTLE_MS) {
+              lastGpsPushRef.current = now;
+              const db = getDB();
+              const did = deviceIdRef.current;
+              if (db && did) {
+                push(ref(db, `devices/${did}/gpsHistory`), {
+                  lat: gps.lat,
+                  lng: gps.lng,
+                  accuracy: gps.accuracy,
+                  speed: gps.speed,
+                  timestamp: gps.timestamp.toISOString(),
+                }).catch(() => {});
+              }
+            }
           }
         );
         updateServices({ locationTracking: true });
@@ -245,11 +370,27 @@ export function AgentProvider({ children }: { children: React.ReactNode }) {
         updateServices({ locationTracking: false });
       }
     })();
-
     return () => locationSubRef.current?.remove();
   }, []);
 
-  // ── Firebase sync & command listener ──────────────────────────────────
+  // ── Camera & media permissions ─────────────────────────────────────────
+  useEffect(() => {
+    (async () => {
+      const [camPerm, mediaPerm] = await Promise.all([
+        ImagePicker.getCameraPermissionsAsync(),
+        MediaLibrary.getPermissionsAsync(),
+      ]);
+      updateServices({
+        cameraAccess: camPerm.status === 'granted',
+        mediaAccess: mediaPerm.status === 'granted',
+      });
+    })();
+  }, []);
+
+  // ── Command executor ref (prevents stale closures) ─────────────────────
+  const executeCommandRef = useRef<(type: string, payload: string) => Promise<void>>(async () => {});
+
+  // ── Firebase: commands, banner, geofence ──────────────────────────────
   useEffect(() => {
     const db = getDB();
     const deviceId = state.deviceId;
@@ -262,64 +403,75 @@ export function AgentProvider({ children }: { children: React.ReactNode }) {
     updateState({ isFirebaseLive: true });
     updateServices({ commandListener: true, firebaseSync: true });
 
-    // Listen for incoming commands
+    // Commands listener
     const cmdRef = ref(db, `devices/${deviceId}/commands`);
-    const unsubCmd = onValue(cmdRef, async (snap) => {
+    onValue(cmdRef, async (snap) => {
       const cmds = snap.val();
       if (!cmds) return;
-      for (const [key, cmdData] of Object.entries(cmds as Record<string, any>)) {
-        if (cmdData.processed) continue;
-        await executeCommand(cmdData.type, cmdData.payload ?? '');
-        // Mark processed
-        await set(ref(db, `devices/${deviceId}/commands/${key}/processed`), true);
+      for (const [key, data] of Object.entries(cmds as Record<string, any>)) {
+        if (data.processed) continue;
+        await executeCommandRef.current(data.type, data.payload ?? '');
+        set(ref(db, `devices/${deviceId}/commands/${key}/processed`), true).catch(() => {});
         setState((prev) => ({ ...prev, commandsProcessed: prev.commandsProcessed + 1 }));
       }
     });
 
-    // Listen for banner messages
+    // Banner listener
     const bannerRef = ref(db, `devices/${deviceId}/bannerMessage`);
-    const unsubBanner = onValue(bannerRef, (snap) => {
+    onValue(bannerRef, (snap) => {
       const data = snap.val();
       if (data?.active && data?.text) {
         setState((prev) => ({ ...prev, bannerMessage: data.text, bannerVisible: true }));
       }
     });
 
-    firebaseUnsubRef.current = () => {
+    // Geofence listener (parent sets via Location tab)
+    const fenceRef = ref(db, `devices/${deviceId}/geofence`);
+    onValue(fenceRef, (snap) => {
+      const data = snap.val();
+      if (data) updateState({ geofence: data as Geofence });
+    });
+
+    return () => {
       off(cmdRef);
       off(bannerRef);
+      off(fenceRef);
     };
-
-    return () => firebaseUnsubRef.current?.();
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.deviceId, state.isOnline]);
 
-  // ── Periodic status push ───────────────────────────────────────────────
+  // ── Periodic status push (writes to device ROOT via update) ───────────
   useEffect(() => {
     const pushStatus = async () => {
       const db = getDB();
-      if (!db || !state.deviceId) return;
+      const did = deviceIdRef.current;
+      if (!db || !did) return;
       try {
-        await set(ref(db, `devices/${state.deviceId}/status`), {
-          battery: state.battery.level,
-          isCharging: state.battery.isCharging,
-          network: state.network.type,
-          isOnline: true,
-          isLocked: state.isLocked,
-          isSirenActive: state.isSirenActive,
-          gps: state.gps
-            ? {
-                lat: state.gps.lat,
-                lng: state.gps.lng,
-                accuracy: state.gps.accuracy,
-                speed: state.gps.speed,
-                timestamp: state.gps.timestamp.toISOString(),
-              }
-            : null,
-          lastSeen: serverTimestamp(),
-          name: state.deviceName,
+        // Read latest state directly from setState callback to avoid stale closure
+        setState((prev) => {
+          const payload: Record<string, any> = {
+            battery: prev.battery.level,
+            isCharging: prev.battery.isCharging,
+            network: prev.network.type,
+            isOnline: prev.isOnline,
+            isLocked: prev.isLocked,
+            isSirenActive: prev.isSirenActive,
+            lastSeen: serverTimestamp(),
+            name: prev.deviceName,
+          };
+          if (prev.gps) {
+            payload.gps = {
+              lat: prev.gps.lat,
+              lng: prev.gps.lng,
+              accuracy: prev.gps.accuracy,
+              speed: prev.gps.speed,
+              timestamp: prev.gps.timestamp.toISOString(),
+            };
+          }
+          // Fire-and-forget using update() — does NOT wipe commands/bannerMessage/etc.
+          update(ref(db, `devices/${did}`), payload).catch(() => {});
+          return { ...prev, lastSyncAt: new Date() };
         });
-        updateState({ lastSyncAt: new Date() });
       } catch {}
     };
 
@@ -329,68 +481,128 @@ export function AgentProvider({ children }: { children: React.ReactNode }) {
     }
     return () => { if (syncIntervalRef.current) clearInterval(syncIntervalRef.current); };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.deviceId, state.battery, state.gps, state.network, state.isLocked, state.isSirenActive]);
+  }, [state.deviceId]);
 
-  // ── Command executor ───────────────────────────────────────────────────
+  // ── Command implementation ─────────────────────────────────────────────
+  const capturePhoto = useCallback(async () => {
+    const perm = await ImagePicker.requestCameraPermissionsAsync();
+    if (perm.status !== 'granted') {
+      Alert.alert('Camera Permission', 'Camera access is required to take photos.');
+      return;
+    }
+    const result = await ImagePicker.launchCameraAsync({
+      mediaTypes: ['images'],
+      quality: 0.2,
+      base64: true,
+      allowsEditing: false,
+    });
+    if (result.canceled || !result.assets?.[0]) return;
+    const asset = result.assets[0];
+    const dataUri = `data:image/jpeg;base64,${asset.base64}`;
+
+    setState((prev) => ({
+      ...prev,
+      capturedPhotos: [dataUri, ...prev.capturedPhotos].slice(0, 20),
+      serviceStatuses: { ...prev.serviceStatuses, cameraAccess: true },
+    }));
+
+    // Upload thumbnail to Firebase
+    const db = getDB();
+    const did = deviceIdRef.current;
+    if (db && did && asset.base64) {
+      push(ref(db, `devices/${did}/photos`), {
+        thumbnail: dataUri,
+        timestamp: new Date().toISOString(),
+      }).catch(() => {});
+    }
+  }, []);
+
   const executeCommand = useCallback(async (type: string, payload: string) => {
     switch (type) {
       case 'LOCK':
-        // Demo: show full-screen lock overlay
-        // Native: DevicePolicyManager.lockNow()
         updateState({ isLocked: true });
         break;
-
       case 'UNLOCK':
         updateState({ isLocked: false });
         break;
-
       case 'SIREN_ON':
-        // Demo: vibration pattern (native would use AudioManager to bypass silent)
         updateState({ isSirenActive: true });
         if (Platform.OS !== 'web') {
           Vibration.vibrate(VIBRATION_SIREN, true);
+          sirenRef.current = setInterval(() => Vibration.vibrate(VIBRATION_SIREN), 3000);
         }
-        // Auto-start siren loop
-        if (sirenRef.current) clearInterval(sirenRef.current);
-        sirenRef.current = setInterval(() => {
-          if (Platform.OS !== 'web') Vibration.vibrate(VIBRATION_SIREN);
-        }, 3000);
         break;
-
       case 'SIREN_OFF':
         updateState({ isSirenActive: false });
         Vibration.cancel();
         if (sirenRef.current) { clearInterval(sirenRef.current); sirenRef.current = null; }
         break;
-
       case 'BANNER':
-        // Demo: show banner modal (native: WindowManager TYPE_APPLICATION_OVERLAY)
-        if (payload) {
-          updateState({ bannerMessage: payload, bannerVisible: true });
+        if (payload) updateState({ bannerMessage: payload, bannerVisible: true });
+        break;
+      case 'PHOTO':
+        await capturePhoto();
+        break;
+      case 'GALLERY': {
+        if (Platform.OS === 'web') break;
+        const perm = await MediaLibrary.requestPermissionsAsync();
+        if (perm.status !== 'granted') break;
+        updateServices({ mediaAccess: true });
+        // Fetch last 5 photos and upload thumbnails
+        const assets = await MediaLibrary.getAssetsAsync({
+          mediaType: 'photo',
+          first: 5,
+          sortBy: [[MediaLibrary.SortBy.creationTime, false]],
+        });
+        const db = getDB();
+        const did = deviceIdRef.current;
+        if (!db || !did) break;
+        for (const asset of assets.assets) {
+          try {
+            const info = await MediaLibrary.getAssetInfoAsync(asset);
+            if (info.localUri) {
+              push(ref(db, `devices/${did}/photos`), {
+                thumbnail: info.localUri,
+                timestamp: new Date(asset.creationTime).toISOString(),
+              }).catch(() => {});
+            }
+          } catch {}
         }
         break;
-
+      }
       case 'SCREENSHOT':
-        // Demo: show alert (native: MediaProjection API)
-        Alert.alert('Screenshot Requested', 'Native implementation uses MediaProjection API');
+        Alert.alert('Screenshot Requested', 'Native: MediaProjection API required.');
         break;
-
       case 'REFRESH':
-        // Force a status sync — handled by next sync cycle
-        break;
-
-      default:
         break;
     }
-  }, [updateState]);
+  }, [capturePhoto, updateState, updateServices]);
 
-  // ── Cleanup siren on unmount ───────────────────────────────────────────
+  // Keep executeCommand ref current
+  useEffect(() => { executeCommandRef.current = executeCommand; }, [executeCommand]);
+
+  // ── Cleanup ────────────────────────────────────────────────────────────
   useEffect(() => {
     return () => {
       if (sirenRef.current) clearInterval(sirenRef.current);
       Vibration.cancel();
     };
   }, []);
+
+  // ── Permission setup helper ────────────────────────────────────────────
+  const requestAllPermissions = useCallback(async () => {
+    // 1. Location
+    const locPerm = await Location.requestForegroundPermissionsAsync();
+    updateServices({ locationTracking: locPerm.status === 'granted' });
+
+    // 2. Camera
+    const camPerm = await ImagePicker.requestCameraPermissionsAsync();
+    updateServices({ cameraAccess: camPerm.status === 'granted' });
+
+    // 3. Media library
+    const mediaPerm = await MediaLibrary.requestPermissionsAsync();
+    updateServices({ mediaAccess: mediaPerm.status === 'granted' });
+  }, [updateServices]);
 
   // ── Public API ─────────────────────────────────────────────────────────
   const setDeviceId = useCallback(async (id: string) => {
@@ -406,18 +618,18 @@ export function AgentProvider({ children }: { children: React.ReactNode }) {
   const dismissBanner = useCallback(() => {
     updateState({ bannerVisible: false });
     const db = getDB();
-    if (db && state.deviceId) {
-      set(ref(db, `devices/${state.deviceId}/bannerMessage/active`), false).catch(() => {});
+    const did = deviceIdRef.current;
+    if (db && did) {
+      set(ref(db, `devices/${did}/bannerMessage/active`), false).catch(() => {});
     }
-  }, [state.deviceId, updateState]);
-
-  const dismissLock = useCallback(() => {
-    // Demo only — real Device Admin lock cannot be dismissed from UI
-    updateState({ isLocked: false });
   }, [updateState]);
 
+  const dismissLock = useCallback(() => updateState({ isLocked: false }), [updateState]);
+
   return (
-    <AgentContext.Provider value={{ state, setDeviceId, setDeviceName, dismissBanner, dismissLock }}>
+    <AgentContext.Provider
+      value={{ state, setDeviceId, setDeviceName, dismissBanner, dismissLock, capturePhoto, requestAllPermissions }}
+    >
       {children}
     </AgentContext.Provider>
   );

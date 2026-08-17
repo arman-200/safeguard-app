@@ -9,6 +9,7 @@ import {
   onValue,
   set,
   push,
+  update,
   serverTimestamp,
   off,
   type Database,
@@ -46,4 +47,4 @@ export function getDB(): Database | null {
   return _db;
 }
 
-export { ref, onValue, set, push, serverTimestamp, off };
+export { ref, onValue, set, push, update, serverTimestamp, off };
